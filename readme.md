@@ -1097,6 +1097,10 @@ $uncached = MostPopularPosts::make()->nocache()->get();
 $uncached = MostPopularPosts::make()->fresh();
 ```
 
+When a query is ran with `nocache()` or `fresh()`, any cacheable queries that are ran within
+it also skip the cache, no matter how deeply they are nested. Queries that are ran afterwards
+are cached as usual. Calling `cache()` on a nested query does not opt it back in to the cache.
+
 See the `ArtisanSdk\CQRS\Buses\Cached` class for more public methods that can be
 used to customize the query's caching mechanisms including bypassing cache,
 setting a custom key, using tag based caches, and using a different cache

@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace ArtisanSdk\CQRS\Tests\Unit\Buses;
 
+use ArrayObject;
 use ArtisanSdk\Contract\{Cacheable as Contract, Invokable, Runnable};
+use ArtisanSdk\CQRS\{Builder, Dispatcher};
 use ArtisanSdk\CQRS\Buses\Cached;
+use ArtisanSdk\CQRS\Command;
 use ArtisanSdk\CQRS\Tests\Fakes\Queries\{Cacheable, Query as BaseQuery};
 use ArtisanSdk\CQRS\Tests\TestCase;
-use ArtisanSdk\CQRS\{Builder, Dispatcher};
 use BadMethodCallException;
-use Illuminate\Cache\Repository;
+use Closure;
+use Illuminate\Cache\{ArrayStore, Repository};
 use Mockery;
 use Mockery\MockInterface;
 use RuntimeException;
@@ -156,5 +159,153 @@ class CachedTest extends TestCase
         $cached = (new Dispatcher($this->app))->query($query);
 
         $this->assertSame($cached->run(), $query->get());
+    }
+
+    public function test_nested_queries_are_only_uncached_within_an_uncached_query()
+    {
+        [$make, $runs] = $this->nestedQueries();
+
+        $make('parent')->fresh();
+        $make('parent')->fresh();
+        $this->assertSame(['parent' => 2, 'child' => 2, 'grandchild' => 2], $runs->getArrayCopy(), 'Every nested query should be uncached.');
+
+        $make('child')->get();
+        $make('child')->get();
+        $this->assertSame(['parent' => 2, 'child' => 3, 'grandchild' => 3], $runs->getArrayCopy(), 'Queries ran afterwards should be cached.');
+
+        $make('parent')->get();
+        $this->assertSame(['parent' => 3, 'child' => 3, 'grandchild' => 3], $runs->getArrayCopy(), 'Queries nested in a cached query should be cached.');
+    }
+
+    public function test_siblings_of_a_nested_uncached_query_are_cached()
+    {
+        [$make, $runs] = $this->nestedQueries();
+
+        $make('grandchild')->get();
+        $this->cached(function () use ($make) {
+            $make('child')->fresh();
+            $make('grandchild')->get();
+        })->get();
+
+        $this->assertSame(['parent' => 0, 'child' => 1, 'grandchild' => 2], $runs->getArrayCopy());
+    }
+
+    public function test_nested_queries_remain_uncached_after_a_nested_query_completes()
+    {
+        [$make, $runs] = $this->nestedQueries();
+
+        $this->cached(function () use ($make) {
+            $make('child')->fresh();
+            $make('child')->cache()->get();
+            $make('child')->get();
+        })->fresh();
+
+        $this->assertSame(['parent' => 0, 'child' => 3, 'grandchild' => 3], $runs->getArrayCopy());
+    }
+
+    public function test_queries_are_cached_again_after_an_uncached_query_throws()
+    {
+        $query = $this->cached(fn () => throw new RuntimeException('Failed.'));
+
+        try {
+            $query->fresh();
+            $this->fail('The exception should have been thrown.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Failed.', $exception->getMessage());
+        }
+
+        $this->assertTrue($this->cached(fn () => true)->cached());
+    }
+
+    public function test_commands_nested_in_an_uncached_query_still_invalidate_tags()
+    {
+        $command = $this->taggable(fn () => true);
+
+        $this->cached(fn () => $command->run())->fresh();
+
+        $this->assertSame(1, $command->invalidated);
+    }
+
+    public function test_uncached_commands_do_not_uncache_nested_queries()
+    {
+        [$make, $runs] = $this->nestedQueries();
+
+        $command = $this->taggable(fn () => $make('grandchild')->get());
+        $command->nocache()->run();
+        $command->nocache()->run();
+
+        $this->assertSame(0, $command->invalidated);
+        $this->assertSame(1, $runs['grandchild']);
+    }
+
+    /**
+     * Make a cached query from a closure.
+     */
+    protected function cached(Closure $callback, string $key = 'query', ?Repository $driver = null): Cached
+    {
+        $query = new class($callback) extends Cacheable
+        {
+            public $ttl = 60;
+
+            public $key;
+
+            public function __construct(protected Closure $callback) {}
+
+            public function run()
+            {
+                return ($this->callback)();
+            }
+        };
+        $query->key = $key;
+
+        return new Cached($query, new Dispatcher($this->app), $driver ?? new Repository(new ArrayStore));
+    }
+
+    /**
+     * Make a factory for queries that are nested in each other and the count of how often each ran.
+     */
+    protected function nestedQueries(): array
+    {
+        $driver = new Repository(new ArrayStore);
+        $runs = new ArrayObject(['parent' => 0, 'child' => 0, 'grandchild' => 0]);
+        $nested = ['parent' => 'child', 'child' => 'grandchild', 'grandchild' => null];
+
+        $make = function (string $name) use (&$make, $driver, $runs, $nested) {
+            return $this->cached(function () use (&$make, $name, $runs, $nested) {
+                $runs[$name]++;
+
+                return $nested[$name] ? $make($nested[$name])->get() : 'foo';
+            }, $name, $driver);
+        };
+
+        return [$make, $runs];
+    }
+
+    /**
+     * Make a taggable command from a closure which counts how often its tags are invalidated.
+     */
+    protected function taggable(Closure $callback): Cached
+    {
+        $command = new class($callback) extends Command
+        {
+            public function __construct(protected Closure $callback) {}
+
+            public function run()
+            {
+                return ($this->callback)();
+            }
+        };
+
+        return new class($command, new Dispatcher($this->app)) extends Cached
+        {
+            public int $invalidated = 0;
+
+            public function invalidate(): self
+            {
+                $this->invalidated++;
+
+                return $this;
+            }
+        };
     }
 }

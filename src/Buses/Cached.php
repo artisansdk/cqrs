@@ -49,6 +49,13 @@ class Cached implements Contract
     protected $cached = true;
 
     /**
+     * Is a cacheable query currently being ran outside the cache?
+     *
+     * @var bool
+     */
+    protected static $uncached = false;
+
+    /**
      * Inject the underlying  that this class proxies to.
      *
      * @param  Runnable  $runnable
@@ -75,10 +82,16 @@ class Cached implements Contract
     /**
      * Should the query be cached?
      *
+     * A query is never cached while it is nested in a query that is being ran outside the cache.
+     *
      * @return bool
      */
     public function cached(): bool
     {
+        if (static::$uncached && $this->toBase() instanceof Cacheable) {
+            return false;
+        }
+
         return $this->cached;
     }
 
@@ -183,7 +196,7 @@ class Cached implements Contract
     }
 
     /**
-     * Run the query outside the cache.
+     * Run the query, and any queries nested in it, outside the cache.
      *
      * @return mixed
      */
@@ -290,7 +303,7 @@ class Cached implements Contract
             }
         }
 
-        $response = $callable();
+        $response = $this->call($callable);
 
         if ($this->cached() && $runnable instanceof Cacheable) {
 
@@ -310,6 +323,29 @@ class Cached implements Contract
         }
 
         return $response;
+    }
+
+    /**
+     * Call the closure such that queries nested in an uncached query are also uncached.
+     *
+     * @param  Closure  $callable
+     * @return mixed
+     */
+    protected function call(Closure $callable)
+    {
+        // Commands are only wrapped to invalidate tags so they have no bearing on nested queries.
+        if ($this->cached() || ! $this->toBase() instanceof Cacheable) {
+            return $callable();
+        }
+
+        $previous = static::$uncached;
+        static::$uncached = true;
+
+        try {
+            return $callable();
+        } finally {
+            static::$uncached = $previous;
+        }
     }
 
     /**
