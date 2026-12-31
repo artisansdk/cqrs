@@ -298,9 +298,10 @@ class Builder implements Runnable
     protected function proxyToCached($method, ...$arguments)
     {
         if ($this->runnable instanceof Cached) {
-            $response = $this->runnable->$method(...$arguments);
+            $runnable = $this->toBase();
+            $response = $runnable->$method(...$arguments);
 
-            if ($response === $this->runnable) {
+            if ($response === $runnable) {
                 return $this;
             }
 
